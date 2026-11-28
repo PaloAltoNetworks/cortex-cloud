@@ -87,7 +87,7 @@ The Cortex Cloud portal's Kubernetes connect wizard has two sections: **(a)** **
 |------|-----------------|---------|
 | **bash** | 4.0+ | Script runtime (see macOS note below) |
 | **docker** | 20.10+ with `buildx` | Pull/push multi-arch images |
-| **yq** | v4 (mikefarah/yq) | YAML processing |
+| **yq** | mikefarah/yq v4+ (recommended) or Python yq | YAML processing |
 | **jq** | 1.6+ | JSON processing |
 | **curl** | any recent | Chart download + version check |
 | **helm** | 3.8+ | Pull the chart from the source OCI registry (only with `--chart-version`) |
@@ -95,7 +95,7 @@ The Cortex Cloud portal's Kubernetes connect wizard has two sections: **(a)** **
 
 > **macOS ships bash 3.2.** Install a newer one with `brew install bash` — no shell change needed; `kcli`'s `/usr/bin/env bash` shebang will pick up Homebrew's bash if it's first on `PATH`.
 
-> **yq must be the Go-based mikefarah/yq**, not the Python one. Check with `yq --version`.
+> **Either `yq` works.** `kcli` detects which one is installed: the Go-based [mikefarah/yq](https://github.com/mikefarah/yq) v4+ (`brew install yq`, `snap install yq`, or the GitHub release binary — recommended), or the Python [kislyuk/yq](https://github.com/kislyuk/yq) that `apt install yq` provides on Ubuntu/Debian. mikefarah/yq **v3** is not supported.
 
 > The machine running `kcli` needs access to both the Cortex source registry and your private registry. The cluster only needs access to your private registry.
 

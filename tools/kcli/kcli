@@ -19,8 +19,9 @@
 #   version  — print the kcli version.
 #   help     — show top-level help.
 #
-# Prerequisites: bash 4+, docker (with buildx), curl, jq, yq (mikefarah v4),
-#                tar, base64.
+# Prerequisites: bash 4+, docker (with buildx), curl, jq, tar, base64, and
+#                yq — either mikefarah/yq v4+ (recommended) or the Python
+#                kislyuk/yq jq-wrapper (Ubuntu/Debian `apt install yq`).
 #
 # Copyright (c) Palo Alto Networks. Licensed under Apache-2.0.
 
@@ -62,7 +63,7 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
-readonly VERSION="1.3.0"
+readonly VERSION="1.3.1"
 readonly PROGRAM_NAME="kcli"
 
 # Minimum supported konnector bundle major version. The mirror flow relies
@@ -239,14 +240,113 @@ is_yaml_file() {
   esac
 }
 
+# ─── yq compatibility layer ─────────────────────────────────────────────
+# Two unrelated tools ship under the name `yq`:
+#   * mikefarah/yq v4 (Go)    — brew, snap, GitHub release binaries.
+#   * kislyuk/yq     (Python) — `apt install yq` on Ubuntu/Debian, `pip
+#                               install yq`. A jq wrapper: prints JSON by
+#                               default, needs -r for raw strings and -y
+#                               for YAML output.
+# kcli only needs three primitives — read a scalar, YAML→JSON, JSON→YAML —
+# and every query is a plain path expression valid in both dialects. All
+# yq calls MUST go through the helpers below; never call `yq` directly.
+#
+# YQ_FLAVOR is set once by detect_yq_flavor: "mikefarah" | "python".
+YQ_FLAVOR=""
+
+# detect_yq_flavor
+# Identifies which yq is on PATH and sets YQ_FLAVOR. Exits with an
+# actionable install hint for anything unsupported (e.g. mikefarah v3,
+# whose CLI syntax differs entirely). Idempotent.
+#
+# mikefarah: "yq (https://github.com/mikefarah/yq/) version v4.x.y"
+# python:    "yq 3.4.3" / "yq 0.0.0" (Ubuntu 24.04 package); identified
+#            by its --help advertising --yaml-output.
+detect_yq_flavor() {
+  [[ -n "$YQ_FLAVOR" ]] && return 0
+
+  local ver_out help_out major
+  ver_out=$(yq --version 2>&1 || true)
+
+  if [[ "$ver_out" == *mikefarah* ]]; then
+    major=$(sed -nE 's/.*version v?([0-9]+)\..*/\1/p' <<<"$ver_out" | head -1)
+    if [[ -n "$major" ]] && (( major >= 4 )); then
+      YQ_FLAVOR="mikefarah"
+      log "yq flavor: mikefarah ($ver_out)"
+      return 0
+    fi
+  else
+    help_out=$(yq --help 2>&1 || true)
+    if [[ "$help_out" == *--yaml-output* ]]; then
+      YQ_FLAVOR="python"
+      log "yq flavor: python/kislyuk ($ver_out)"
+      return 0
+    fi
+  fi
+
+  error "Unsupported yq: $(command -v yq) reports '${ver_out:-<no output>}'."
+  error "kcli supports mikefarah/yq v4+ (recommended) or the Python yq (kislyuk/yq)."
+  echo "" >&2
+  case "$(uname -s 2>/dev/null)" in
+    Darwin)
+      error "Install it with:"
+      error "    brew install yq"
+      ;;
+    *)
+      local arch
+      case "$(uname -m 2>/dev/null)" in
+        x86_64|amd64)  arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *)             arch="<arch>" ;;
+      esac
+      error "Install it with (places it ahead of /usr/bin on the default PATH):"
+      error "    sudo curl -fsSL -o /usr/local/bin/yq \\"
+      error "      https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${arch}"
+      error "    sudo chmod +x /usr/local/bin/yq"
+      error "    hash -r && yq --version"
+      error "Or:  sudo snap install yq"
+      ;;
+  esac
+  exit 1
+}
+
 # yq_or_empty <yq-expr> <file>
-# Like `yq <expr> <file>`, but emits an empty string instead of "null"
-# for missing keys, and never fails the script.
+# Reads a single scalar as a raw (unquoted) string. Emits an empty string
+# instead of "null" for missing keys, and never fails the script.
 yq_or_empty() {
   local expr="$1" file="$2" value
-  value=$(yq "$expr" "$file" 2>/dev/null || true)
+  detect_yq_flavor
+  if [[ "$YQ_FLAVOR" == "python" ]]; then
+    value=$(yq -r "$expr" "$file" 2>/dev/null || true)
+  else
+    value=$(yq "$expr" "$file" 2>/dev/null || true)
+  fi
   [[ "$value" == "null" ]] && value=""
   printf '%s' "$value"
+}
+
+# yaml_to_json <file>
+# Prints the whole YAML document as JSON on stdout.
+yaml_to_json() {
+  local file="$1"
+  detect_yq_flavor
+  if [[ "$YQ_FLAVOR" == "python" ]]; then
+    yq '.' "$file"
+  else
+    yq -o=json '.' "$file"
+  fi
+}
+
+# json_to_yaml
+# Reads JSON on stdin, prints YAML on stdout. The Python flavor gets a
+# huge --width so long scalars (e.g. dockerPullSecret) are never folded.
+json_to_yaml() {
+  detect_yq_flavor
+  if [[ "$YQ_FLAVOR" == "python" ]]; then
+    yq -y --width 1000000 '.'
+  else
+    yq -P
+  fi
 }
 
 # resolve_env <chart-values-yaml> <operator-values-yaml>
@@ -1001,11 +1101,25 @@ extract_credentials_from_values() {
   fi
   ok "dockerPullSecret extracted."
 
-  sa_json_key=$(echo "$docker_pull_secret" | base64_decode 2>/dev/null \
-    | jq -r '.auths | to_entries[0].value.password' 2>/dev/null || echo "")
+  # Decode in two explicit steps so the operator learns WHICH stage broke
+  # (bad base64 vs. not a Docker config.json) instead of a generic warning.
+  local decoded_config=""
+  if ! decoded_config=$(echo "$docker_pull_secret" | base64_decode 2>/dev/null) \
+      || [[ -z "$decoded_config" ]]; then
+    warn "Failed to decode service-account key: global.dockerPullSecret is not valid base64."
+    if [[ "$docker_pull_secret" == \"* || "$docker_pull_secret" == \'* ]]; then
+      warn "The value still contains surrounding quotes — remove them from global.dockerPullSecret."
+    fi
+    sa_json_key=""
+    return
+  fi
 
-  if [[ -z "$sa_json_key" || "$sa_json_key" == "null" ]]; then
-    warn "Failed to decode service-account key from dockerPullSecret."
+  sa_json_key=$(jq -r '.auths | to_entries[0].value.password // empty' \
+                  <<<"$decoded_config" 2>/dev/null || true)
+
+  if [[ -z "$sa_json_key" ]]; then
+    warn "Failed to decode service-account key: decoded global.dockerPullSecret is not"
+    warn "a Docker config JSON with an .auths.<registry>.password entry."
     sa_json_key=""
     return
   fi
@@ -1202,7 +1316,7 @@ build_bundle_image_list() {
   local chart_values_yaml="$1" values_yaml="$2"
   local chart_values_json env
 
-  chart_values_json=$(yq -o=json '.' "$chart_values_yaml")
+  chart_values_json=$(yaml_to_json "$chart_values_yaml")
   env=$(resolve_env "$chart_values_yaml" "$values_yaml")
 
   jq -n \
@@ -1526,14 +1640,14 @@ rewrite_values_in_place() {
 
   # Round-trip via jq so we get a deterministic transformation, then
   # write through a temp file in the same directory (atomic mv on the
-  # same filesystem). yq -P preserves YAML formatting on the way out.
+  # same filesystem). json_to_yaml emits block-style YAML on the way out.
   local tmp_out
   tmp_out=$(mktemp "${values_file}.kcli-XXXXXX")
   register_temp_file "$tmp_out"
 
-  if ! yq -o=json '.' "$values_file" \
+  if ! yaml_to_json "$values_file" \
        | jq "${jq_args[@]}" "$jq_filter" \
-       | yq -P > "$tmp_out"; then
+       | json_to_yaml > "$tmp_out"; then
     error "Failed to rewrite values file. Original is unchanged; backup preserved at: $backup_path"
     exit 1
   fi
@@ -1695,6 +1809,7 @@ cmd_mirror() {
   local -a prereqs=(docker base64 yq jq curl tar)
   [[ -n "$chart_version" ]] && prereqs+=(helm)
   check_prerequisites "${prereqs[@]}"
+  detect_yq_flavor
   if ! docker buildx version &>/dev/null; then
     error "'docker buildx' is required for pushing multi-arch manifests."
     error "Install it: https://docs.docker.com/buildx/install/"
@@ -1711,6 +1826,7 @@ cmd_mirror() {
   log "Values file: $values_file"
   log "Push target: $push_target"
   log "Dry run:     $dry_run"
+  log "yq flavor:   $YQ_FLAVOR"
 
   print_banner "${PROGRAM_NAME} — image mirror"
   if [[ -n "$chart_tgz_file" ]]; then
